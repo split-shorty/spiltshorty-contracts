@@ -23,7 +23,7 @@ pub struct SplitConfig {
 /// Key: (split_id, token_address)
 /// Value: SplitAccounting
 #[contracttype]
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct SplitAccounting {
     /// Total amount ever deposited into this pool for this token.
     pub total_deposited: i128,
