@@ -3,7 +3,7 @@
 extern crate std;
 
 use soroban_sdk::{
-    testutils::Address as _,
+    testutils::{Address as _, Ledger},
     token::{Client as TokenClient, StellarAssetClient},
     Address, Env, Vec,
 };
@@ -378,4 +378,378 @@ fn test_rounding_three_equal_recipients() {
     client.claim(&split_id, &ctx.token_id, &r1);
     client.claim(&split_id, &ctx.token_id, &r2);
     client.claim(&split_id, &ctx.token_id, &r3);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Stream tests
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// ── create_stream ─────────────────────────────────────────────────────────────
+
+#[test]
+fn test_create_stream_valid() {
+    let ctx = TestCtx::new();
+    let client = ctx.client();
+
+    let sender = Address::generate(&ctx.env);
+    let recipient = Address::generate(&ctx.env);
+    ctx.mint_to(&sender, 1_000_000);
+
+    let start = 1_000u64;
+    let cliff = 1_200u64;   // 200 s after start
+    let end   = 2_000u64;   // 1 000 s total
+
+    let stream_id = client.create_stream(
+        &sender, &recipient, &ctx.token_id,
+        &1_000_000i128, &start, &cliff, &end,
+    );
+    assert_eq!(stream_id, 1);
+
+    let s = client.get_stream(&stream_id);
+    assert_eq!(s.sender,       sender);
+    assert_eq!(s.recipient,    recipient);
+    assert_eq!(s.total_amount, 1_000_000);
+    assert_eq!(s.claimed_amount, 0);
+    assert!(!s.is_ended);
+}
+
+#[test]
+fn test_stream_ids_increment() {
+    let ctx = TestCtx::new();
+    let client = ctx.client();
+
+    let sender = Address::generate(&ctx.env);
+    let r = Address::generate(&ctx.env);
+    ctx.mint_to(&sender, 2_000_000);
+
+    let id1 = client.create_stream(&sender, &r, &ctx.token_id, &1_000_000i128, &100u64, &100u64, &200u64);
+    let id2 = client.create_stream(&sender, &r, &ctx.token_id, &1_000_000i128, &100u64, &100u64, &200u64);
+    assert_eq!(id1, 1);
+    assert_eq!(id2, 2);
+}
+
+#[test]
+#[should_panic]
+fn test_create_stream_zero_amount_rejected() {
+    let ctx = TestCtx::new();
+    let client = ctx.client();
+    let sender = Address::generate(&ctx.env);
+    let r = Address::generate(&ctx.env);
+    client.create_stream(&sender, &r, &ctx.token_id, &0i128, &100u64, &100u64, &200u64);
+}
+
+#[test]
+#[should_panic]
+fn test_create_stream_cliff_before_start_rejected() {
+    let ctx = TestCtx::new();
+    let client = ctx.client();
+    let sender = Address::generate(&ctx.env);
+    let r = Address::generate(&ctx.env);
+    ctx.mint_to(&sender, 1_000);
+    // cliff (50) < start (100) → InvalidCliff
+    client.create_stream(&sender, &r, &ctx.token_id, &1_000i128, &100u64, &50u64, &200u64);
+}
+
+#[test]
+#[should_panic]
+fn test_create_stream_end_not_after_start_rejected() {
+    let ctx = TestCtx::new();
+    let client = ctx.client();
+    let sender = Address::generate(&ctx.env);
+    let r = Address::generate(&ctx.env);
+    ctx.mint_to(&sender, 1_000);
+    // end (100) == start (100) → InvalidEndTime
+    client.create_stream(&sender, &r, &ctx.token_id, &1_000i128, &100u64, &100u64, &100u64);
+}
+
+// ── vested_balance — pre-cliff ────────────────────────────────────────────────
+
+#[test]
+fn test_vested_balance_zero_before_cliff() {
+    let ctx = TestCtx::new();
+    let client = ctx.client();
+
+    let sender = Address::generate(&ctx.env);
+    let r = Address::generate(&ctx.env);
+    ctx.mint_to(&sender, 1_000_000);
+
+    // ledger timestamp = 0 by default in tests
+    let stream_id = client.create_stream(
+        &sender, &r, &ctx.token_id,
+        &1_000_000i128,
+        &1_000u64,  // start
+        &2_000u64,  // cliff
+        &3_000u64,  // end
+    );
+
+    // Now = 0, which is before start (1000) → vested = 0
+    let bal = client.vested_balance(&stream_id);
+    assert_eq!(bal, 0);
+}
+
+// ── vested_balance — mid-stream ────────────────────────────────────────────────
+
+#[test]
+fn test_vested_balance_mid_stream() {
+    let ctx = TestCtx::new();
+    let client = ctx.client();
+
+    let sender = Address::generate(&ctx.env);
+    let r = Address::generate(&ctx.env);
+    ctx.mint_to(&sender, 1_000_000);
+
+    // start=0, cliff=0, end=1000 so at t=500 exactly half should be vested
+    let stream_id = client.create_stream(
+        &sender, &r, &ctx.token_id,
+        &1_000_000i128,
+        &0u64,    // start
+        &0u64,    // cliff (immediate)
+        &1_000u64, // end
+    );
+
+    // Advance ledger to t=500
+    ctx.env.ledger().with_mut(|l| l.timestamp = 500);
+
+    let bal = client.vested_balance(&stream_id);
+    assert_eq!(bal, 500_000);
+}
+
+// ── claim_stream — post-end full claim ────────────────────────────────────────
+
+#[test]
+fn test_claim_stream_full_after_end() {
+    let ctx = TestCtx::new();
+    let client = ctx.client();
+
+    let sender = Address::generate(&ctx.env);
+    let recipient = Address::generate(&ctx.env);
+    ctx.mint_to(&sender, 1_000_000);
+
+    let stream_id = client.create_stream(
+        &sender, &recipient, &ctx.token_id,
+        &1_000_000i128, &0u64, &0u64, &1_000u64,
+    );
+
+    // Advance past end
+    ctx.env.ledger().with_mut(|l| l.timestamp = 2_000);
+
+    let claimed = client.claim_stream(&stream_id, &recipient);
+    assert_eq!(claimed, 1_000_000);
+    assert_eq!(ctx.token_client().balance(&recipient), 1_000_000);
+
+    // Stream should now be marked ended
+    let s = client.get_stream(&stream_id);
+    assert!(s.is_ended);
+}
+
+// ── claim_stream — partial mid-stream claim ────────────────────────────────────
+
+#[test]
+fn test_claim_stream_partial_then_rest() {
+    let ctx = TestCtx::new();
+    let client = ctx.client();
+
+    let sender = Address::generate(&ctx.env);
+    let recipient = Address::generate(&ctx.env);
+    ctx.mint_to(&sender, 1_000_000);
+
+    let stream_id = client.create_stream(
+        &sender, &recipient, &ctx.token_id,
+        &1_000_000i128, &0u64, &0u64, &1_000u64,
+    );
+
+    // Claim at t=400 → 400 000 tokens
+    ctx.env.ledger().with_mut(|l| l.timestamp = 400);
+    let first = client.claim_stream(&stream_id, &recipient);
+    assert_eq!(first, 400_000);
+
+    // Claim at t=700 → another 300 000 tokens
+    ctx.env.ledger().with_mut(|l| l.timestamp = 700);
+    let second = client.claim_stream(&stream_id, &recipient);
+    assert_eq!(second, 300_000);
+
+    assert_eq!(ctx.token_client().balance(&recipient), 700_000);
+}
+
+// ── claim_stream — non-recipient rejected ─────────────────────────────────────
+
+#[test]
+#[should_panic]
+fn test_claim_stream_wrong_recipient_rejected() {
+    let ctx = TestCtx::new();
+    let client = ctx.client();
+
+    let sender = Address::generate(&ctx.env);
+    let recipient = Address::generate(&ctx.env);
+    let outsider = Address::generate(&ctx.env);
+    ctx.mint_to(&sender, 1_000_000);
+
+    let stream_id = client.create_stream(
+        &sender, &recipient, &ctx.token_id,
+        &1_000_000i128, &0u64, &0u64, &1_000u64,
+    );
+    ctx.env.ledger().with_mut(|l| l.timestamp = 500);
+    client.claim_stream(&stream_id, &outsider);
+}
+
+// ── claim_stream — nothing before cliff ───────────────────────────────────────
+
+#[test]
+#[should_panic]
+fn test_claim_stream_nothing_before_cliff() {
+    let ctx = TestCtx::new();
+    let client = ctx.client();
+
+    let sender = Address::generate(&ctx.env);
+    let recipient = Address::generate(&ctx.env);
+    ctx.mint_to(&sender, 1_000_000);
+
+    // cliff at t=500, ledger stays at t=0
+    let stream_id = client.create_stream(
+        &sender, &recipient, &ctx.token_id,
+        &1_000_000i128, &0u64, &500u64, &1_000u64,
+    );
+    client.claim_stream(&stream_id, &recipient);
+}
+
+// ── cancel_stream — mid-stream ────────────────────────────────────────────────
+
+#[test]
+fn test_cancel_stream_mid_stream() {
+    let ctx = TestCtx::new();
+    let client = ctx.client();
+
+    let sender = Address::generate(&ctx.env);
+    let recipient = Address::generate(&ctx.env);
+    ctx.mint_to(&sender, 1_000_000);
+
+    let stream_id = client.create_stream(
+        &sender, &recipient, &ctx.token_id,
+        &1_000_000i128, &0u64, &0u64, &1_000u64,
+    );
+
+    // Cancel at t=300: recipient gets 300 000, sender gets 700 000 back
+    ctx.env.ledger().with_mut(|l| l.timestamp = 300);
+    client.cancel_stream(&stream_id, &sender);
+
+    assert_eq!(ctx.token_client().balance(&recipient), 300_000);
+    assert_eq!(ctx.token_client().balance(&sender), 700_000);
+
+    let s = client.get_stream(&stream_id);
+    assert!(s.is_ended);
+}
+
+// ── cancel_stream — after partial recipient claim ─────────────────────────────
+
+#[test]
+fn test_cancel_stream_after_partial_claim() {
+    let ctx = TestCtx::new();
+    let client = ctx.client();
+
+    let sender = Address::generate(&ctx.env);
+    let recipient = Address::generate(&ctx.env);
+    ctx.mint_to(&sender, 1_000_000);
+
+    let stream_id = client.create_stream(
+        &sender, &recipient, &ctx.token_id,
+        &1_000_000i128, &0u64, &0u64, &1_000u64,
+    );
+
+    // Recipient claims 200 000 at t=200
+    ctx.env.ledger().with_mut(|l| l.timestamp = 200);
+    client.claim_stream(&stream_id, &recipient);
+    assert_eq!(ctx.token_client().balance(&recipient), 200_000);
+
+    // Cancel at t=500: vested=500 000, already_claimed=200 000
+    // → recipient gets 300 000 more, sender gets 500 000 back
+    ctx.env.ledger().with_mut(|l| l.timestamp = 500);
+    client.cancel_stream(&stream_id, &sender);
+
+    assert_eq!(ctx.token_client().balance(&recipient), 500_000);
+    assert_eq!(ctx.token_client().balance(&sender), 500_000);
+}
+
+// ── cancel_stream — wrong sender rejected ─────────────────────────────────────
+
+#[test]
+#[should_panic]
+fn test_cancel_stream_wrong_sender_rejected() {
+    let ctx = TestCtx::new();
+    let client = ctx.client();
+
+    let sender = Address::generate(&ctx.env);
+    let recipient = Address::generate(&ctx.env);
+    let outsider = Address::generate(&ctx.env);
+    ctx.mint_to(&sender, 1_000_000);
+
+    let stream_id = client.create_stream(
+        &sender, &recipient, &ctx.token_id,
+        &1_000_000i128, &0u64, &0u64, &1_000u64,
+    );
+    ctx.env.ledger().with_mut(|l| l.timestamp = 300);
+    client.cancel_stream(&stream_id, &outsider);
+}
+
+// ── cancel_stream — already ended rejected ────────────────────────────────────
+
+#[test]
+#[should_panic]
+fn test_cancel_already_ended_stream_rejected() {
+    let ctx = TestCtx::new();
+    let client = ctx.client();
+
+    let sender = Address::generate(&ctx.env);
+    let recipient = Address::generate(&ctx.env);
+    ctx.mint_to(&sender, 1_000_000);
+
+    let stream_id = client.create_stream(
+        &sender, &recipient, &ctx.token_id,
+        &1_000_000i128, &0u64, &0u64, &1_000u64,
+    );
+
+    ctx.env.ledger().with_mut(|l| l.timestamp = 300);
+    client.cancel_stream(&stream_id, &sender);
+
+    // Second cancel should panic
+    client.cancel_stream(&stream_id, &sender);
+}
+
+// ── Full lifecycle: pre-cliff → mid → post-end ────────────────────────────────
+
+#[test]
+fn test_stream_full_lifecycle() {
+    let ctx = TestCtx::new();
+    let client = ctx.client();
+
+    let sender = Address::generate(&ctx.env);
+    let recipient = Address::generate(&ctx.env);
+    ctx.mint_to(&sender, 10_000);
+
+    // start=0, cliff=200, end=1000 (800 s of active vesting)
+    let stream_id = client.create_stream(
+        &sender, &recipient, &ctx.token_id,
+        &10_000i128, &0u64, &200u64, &1_000u64,
+    );
+
+    // t=100 — before cliff, nothing claimable
+    ctx.env.ledger().with_mut(|l| l.timestamp = 100);
+    assert_eq!(client.vested_balance(&stream_id), 0);
+
+    // t=600 — mid-stream: vested = 10_000 * 600/1000 = 6_000
+    ctx.env.ledger().with_mut(|l| l.timestamp = 600);
+    assert_eq!(client.vested_balance(&stream_id), 6_000);
+
+    let mid = client.claim_stream(&stream_id, &recipient);
+    assert_eq!(mid, 6_000);
+
+    // t=1500 — after end: vested = 10_000, already claimed 6_000 → 4_000 left
+    ctx.env.ledger().with_mut(|l| l.timestamp = 1_500);
+    assert_eq!(client.vested_balance(&stream_id), 4_000);
+
+    let final_claim = client.claim_stream(&stream_id, &recipient);
+    assert_eq!(final_claim, 4_000);
+    assert_eq!(ctx.token_client().balance(&recipient), 10_000);
+
+    let s = client.get_stream(&stream_id);
+    assert!(s.is_ended);
 }
