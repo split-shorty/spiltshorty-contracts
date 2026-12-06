@@ -1,6 +1,8 @@
 # Rust build artifacts
 /target/
-Cargo.lock
+
+# Soroban test snapshots (auto-generated, not committed)
+/test_snapshots/
 
 # Soroban compiled WASM
 *.wasm
