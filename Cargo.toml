@@ -2,6 +2,7 @@
 name = "splitshorty-contracts"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.91"
 authors = ["Split Shorty Contributors"]
 description = "Continuous Revenue Splitting & Time-Vested Streaming Router on Stellar Soroban"
 license = "MIT"
@@ -11,10 +12,10 @@ repository = "https://github.com/Split-Shorty/splitshorty-contracts"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-soroban-sdk = { version = "22.0.0", features = ["alloc"] }
+soroban-sdk = { version = "30", features = ["alloc"] }
 
 [dev-dependencies]
-soroban-sdk = { version = "22.0.0", features = ["testutils", "alloc"] }
+soroban-sdk = { version = "30", features = ["testutils", "alloc"] }
 
 [profile.release]
 opt-level = "z"
