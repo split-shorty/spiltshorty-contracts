@@ -24,7 +24,7 @@ fn load_accounting(env: &Env, split_id: u64, token: &Address) -> SplitAccounting
     env.storage()
         .persistent()
         .get(&DataKey::SplitAccounting(split_id, token.clone()))
-        .unwrap_or(SplitAccounting {
+        .unwrap_or_else(|| SplitAccounting {
             total_deposited: 0,
             claimed: Map::new(env),
         })
